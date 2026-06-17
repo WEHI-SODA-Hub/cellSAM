@@ -23,6 +23,8 @@ dependencies = [
     'dask[distributed]',
     'dask-image',
     'scikit-learn',
+    "xarray>=2025.6.1",
+    "bokeh>=3.9.1",
 ]
 
 [project.optional-dependencies]

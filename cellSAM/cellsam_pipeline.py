@@ -12,6 +12,16 @@ def use_cellsize_gaging(
         inp,
         model,
         device,
+        model_path=None,
+        model_name="cellsam_general",
+        model_version=None,
+        gpu_ids=None,
+        workers_per_gpu=1,
+        dask_client=None,
+        scheduler_address=None,
+        debug_memory=False,
+        memory_log_every=1,
+        tile_batch_size=None,
         block_size=400,
         overlap=200,
         iou_depth=200,
@@ -20,8 +30,28 @@ def use_cellsize_gaging(
         medium_cell_threshold=0.002,
         tile_size=256,
 ):
-    labels = segment_wsi(inp, block_size, overlap, iou_depth, iou_threshold, normalize=False, model=model,
-                         device=device, bbox_threshold=bbox_threshold).compute()
+    segment_kwargs = dict(
+        normalize=False,
+        device=device,
+        bbox_threshold=bbox_threshold,
+        gpu_ids=gpu_ids,
+        workers_per_gpu=workers_per_gpu,
+        dask_client=dask_client,
+        scheduler_address=scheduler_address,
+        debug_memory=debug_memory,
+        memory_log_every=memory_log_every,
+        tile_batch_size=tile_batch_size,
+    )
+    if model is not None:
+        segment_kwargs["model"] = model
+    else:
+        segment_kwargs["model_path"] = model_path
+        segment_kwargs["model_name"] = model_name
+        segment_kwargs["model_version"] = model_version
+
+    labels = segment_wsi(
+        inp, block_size, overlap, iou_depth, iou_threshold, **segment_kwargs
+    ).compute()
 
     median_size, sizes, sizes_abs = get_median_size(labels)
 
@@ -29,12 +59,17 @@ def use_cellsize_gaging(
 
     # only if cells are small we to WSI inference
     if median_size < medium_cell_threshold:
-        doing_wsi = True
         # cells are medium or small -> do WSI
-        # inp = da.from_array(inp, chunks=tile_size)
-        labels = segment_wsi(inp, block_size, overlap, iou_depth, iou_threshold, normalize=False, model=model,
-                             device=device, bbox_threshold=bbox_threshold).compute()
+        labels = segment_wsi(
+            inp, block_size, overlap, iou_depth, iou_threshold, **segment_kwargs
+        ).compute()
     else:
+        if model is None:
+            if model_path is not None:
+                model = get_local_model(model_path)
+            else:
+                model = get_model(model=model_name, version=model_version)
+            model = model.to(device).eval()
         labels = segment_cellular_image(inp, model=model, normalize=False, device=device)[0]
 
     return labels
@@ -64,6 +99,13 @@ def cellsam_pipeline(
         overlap=56,
         iou_depth=56,
         iou_threshold=0.5,
+        gpu_ids=None,
+        workers_per_gpu=1,
+        dask_client=None,
+        scheduler_address=None,
+        debug_memory=False,
+        memory_log_every=1,
+        tile_batch_size=None,
 ):
     """Run the cellsam inference pipeline on `img`.
 
@@ -126,6 +168,25 @@ def cellsam_pipeline(
     iou_depth : int
         TODO: Detail effects of this parameter: is this/should this be
         distinct from overlap?
+    gpu_ids : list[int], optional
+        Physical GPU IDs to use for process-based Dask WSI workers.
+    workers_per_gpu : int, default=1
+        Number of workers to launch per GPU when `gpu_ids` is provided.
+        Total workers are ``len(gpu_ids) * workers_per_gpu``.
+    dask_client : dask.distributed.Client, optional
+        Existing Dask client used for tile dispatch.
+    scheduler_address : str, optional
+        Scheduler address used to create a Dask client when `dask_client`
+        is not provided.
+    debug_memory : bool, default=False
+        If `True`, logs per-worker memory snapshots from `segment_chunk`
+        at tile start/end.
+    memory_log_every : int, default=1
+        Log cadence for memory snapshots; `1` logs every tile, `N` logs
+        every Nth tile.
+    tile_batch_size : int or None, default=None
+        Maximum number of tiles submitted/gathered at once per batch in Dask.
+        Lower values reduce in-flight memory pressure.
     filter_below_min : bool
         TODO: Detail this parameter - is it necessary?
 
@@ -166,21 +227,27 @@ def cellsam_pipeline(
     we'll set ``use_wsi=False``. We'll also forgo any pre/post-processing:
 
     >>> mask = cellsam_pipeline(seg, use_wsi=False)
+    >>> # Multi-GPU WSI:
+    >>> # mask = cellsam_pipeline(seg, use_wsi=True, gpu_ids=[0, 1], workers_per_gpu=3)
     """
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    use_distributed_wsi = use_wsi and (
+        gpu_ids is not None or dask_client is not None or scheduler_address is not None
+    )
 
-    if model_path is not None:
-        modelpath = model_path
-        model = get_local_model(modelpath)
-        model.bbox_threshold = bbox_threshold
-        model = model.to(device)
-    else:
-        # To prevent creating model for each block
-        device = 'cuda' if torch.cuda.is_available() else 'cpu'
-        model = get_model()
-        model = model.to(device)
-        model.eval()
-        
+    model = None
+    if not use_distributed_wsi:
+        if model_path is not None:
+            modelpath = model_path
+            model = get_local_model(modelpath)
+            model.bbox_threshold = bbox_threshold
+            model = model.to(device)
+        else:
+            # To prevent creating model for each block
+            device = 'cuda' if torch.cuda.is_available() else 'cpu'
+            model = get_model()
+            model = model.to(device)
+            model.eval()
 
     img = img.astype(np.float32)
     img = normalize_image(img) 
@@ -191,16 +258,63 @@ def cellsam_pipeline(
     inp = da.from_array(img, chunks=chunks)
 
     if use_wsi:
+        wsi_kwargs = dict(
+            normalize=True,
+            device=device,
+            bbox_threshold=bbox_threshold,
+            gpu_ids=gpu_ids,
+            workers_per_gpu=workers_per_gpu,
+            dask_client=dask_client,
+            scheduler_address=scheduler_address,
+            debug_memory=debug_memory,
+            memory_log_every=memory_log_every,
+            tile_batch_size=tile_batch_size,
+        )
+        if model is not None:
+            wsi_kwargs["model"] = model
+        else:
+            wsi_kwargs["model_path"] = model_path
+            wsi_kwargs["model_name"] = "cellsam_general"
+            wsi_kwargs["model_version"] = None
+
         if gauge_cell_size:
-            labels = use_cellsize_gaging(inp, model, device, block_size=block_size, overlap=overlap,
-                                         iou_depth=iou_depth, iou_threshold=iou_threshold, bbox_threshold=bbox_threshold)
+            labels = use_cellsize_gaging(
+                inp,
+                model,
+                device,
+                model_path=model_path,
+                model_name="cellsam_general",
+                model_version=None,
+                gpu_ids=gpu_ids,
+                workers_per_gpu=workers_per_gpu,
+                dask_client=dask_client,
+                scheduler_address=scheduler_address,
+                debug_memory=debug_memory,
+                memory_log_every=memory_log_every,
+                tile_batch_size=tile_batch_size,
+                block_size=block_size,
+                overlap=overlap,
+                iou_depth=iou_depth,
+                iou_threshold=iou_threshold,
+                bbox_threshold=bbox_threshold,
+            )
 
         else:
-            labels = segment_wsi(inp, block_size, overlap, iou_depth, iou_threshold, normalize=True, model=model,
-                                 device=device, bbox_threshold=bbox_threshold).compute()
+            labels = segment_wsi(
+                inp,
+                block_size,
+                overlap,
+                iou_depth,
+                iou_threshold,
+                **wsi_kwargs,
+            ).compute()
     else:
+        if model is None:
+            if model_path is not None:
+                model = get_local_model(model_path)
+            else:
+                model = get_model()
+            model = model.to(device).eval()
         labels = segment_cellular_image(inp, model=model, normalize=True, device=device)[0]
 
     return labels
-
-

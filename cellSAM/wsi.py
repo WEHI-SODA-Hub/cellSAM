@@ -1,6 +1,6 @@
-import functools
 import logging
-import operator
+import os
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import dask
 import dask.array as da
@@ -11,31 +11,263 @@ from dask_image.ndmeasure._utils import _label
 from sklearn import metrics as sk_metrics
 
 from tqdm import tqdm
-import time
 
 from .model import segment_cellular_image
+from .model import get_local_model, get_model
 
-# Initialize a Dask cluster and specify GPU IDs for each worker
-def setup_cluster(gpu_ids):
-    cluster = LocalCluster(n_workers=len(gpu_ids), threads_per_worker=1,
-                           resources={f'GPU{i}': 1 for i in gpu_ids})
+_WORKER_MODEL_CACHE: Dict[Tuple[Any, ...], Any] = {}
+_WORKER_GPU_ID: Optional[int] = None
+
+
+def _worker_memory_stats() -> Dict[str, Any]:
+    stats: Dict[str, Any] = {"pid": os.getpid(), "worker_gpu_id": _WORKER_GPU_ID}
+    try:
+        import psutil
+
+        process = psutil.Process(os.getpid())
+        stats["rss_gb"] = round(process.memory_info().rss / (1024 ** 3), 3)
+    except Exception:
+        stats["rss_gb"] = None
+
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            stats["cuda_alloc_gb"] = round(torch.cuda.memory_allocated() / (1024 ** 3), 3)
+            stats["cuda_reserved_gb"] = round(torch.cuda.memory_reserved() / (1024 ** 3), 3)
+        else:
+            stats["cuda_alloc_gb"] = None
+            stats["cuda_reserved_gb"] = None
+    except Exception:
+        stats["cuda_alloc_gb"] = None
+        stats["cuda_reserved_gb"] = None
+
+    return stats
+
+
+def _should_log_tile(tile_index, memory_log_every: int) -> bool:
+    if memory_log_every <= 1:
+        return True
+    if tile_index is None:
+        return True
+    if isinstance(tile_index, tuple) and len(tile_index) > 0:
+        # Only use spatial indices for cadence.
+        flat_index = 0
+        for idx in tile_index[:-1]:
+            flat_index = flat_index * 1024 + int(idx)
+        return (flat_index % memory_log_every) == 0
+    return False
+
+
+def _normalize_gpu_ids(gpu_ids):
+    if gpu_ids is None:
+        return None
+    if isinstance(gpu_ids, (int, np.integer)):
+        return [int(gpu_ids)]
+    normalized = [int(gpu_id) for gpu_id in gpu_ids]
+    if len(normalized) == 0:
+        raise ValueError("gpu_ids cannot be empty.")
+    return normalized
+
+
+def _build_worker_gpu_map(gpu_ids: Sequence[int], workers_per_gpu: int) -> List[int]:
+    if workers_per_gpu < 1:
+        raise ValueError("workers_per_gpu must be >= 1.")
+    return [gpu_id for gpu_id in gpu_ids for _ in range(workers_per_gpu)]
+
+
+def _set_worker_gpu(gpu_id: int):
+    global _WORKER_GPU_ID
+    os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
+    _WORKER_GPU_ID = int(gpu_id)
+    _WORKER_MODEL_CACHE.clear()
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.set_device(0)
+    except Exception:
+        pass
+    return {"worker_gpu_id": _WORKER_GPU_ID}
+
+
+def _configure_worker_gpu_mapping(client: Client, worker_gpu_map: Sequence[int]):
+    workers = sorted(client.scheduler_info().get("workers", {}).keys())
+    if len(workers) != len(worker_gpu_map):
+        raise ValueError(
+            f"Expected {len(worker_gpu_map)} workers but found {len(workers)}."
+        )
+    for worker, gpu_id in zip(workers, worker_gpu_map):
+        client.run(_set_worker_gpu, gpu_id=gpu_id, workers=[worker])
+
+
+def _model_cache_key(model_spec: Dict[str, Any], device: str):
+    return (
+        model_spec.get("model_path"),
+        model_spec.get("model_name"),
+        model_spec.get("model_version"),
+        device,
+        _WORKER_GPU_ID,
+    )
+
+
+def _get_worker_model(model_spec: Dict[str, Any], device: str):
+    key = _model_cache_key(model_spec, device)
+    if key not in _WORKER_MODEL_CACHE:
+        model_path = model_spec.get("model_path")
+        if model_path is not None:
+            model = get_local_model(model_path)
+        else:
+            model = get_model(
+                model=model_spec.get("model_name", "cellsam_general"),
+                version=model_spec.get("model_version"),
+            )
+        model = model.to(device)
+        model.eval()
+        _WORKER_MODEL_CACHE[key] = model
+    return _WORKER_MODEL_CACHE[key]
+
+
+def setup_cluster(gpu_ids, workers_per_gpu=1):
+    gpu_ids = _normalize_gpu_ids(gpu_ids)
+    if gpu_ids is None:
+        raise ValueError("gpu_ids must be provided for setup_cluster.")
+    worker_gpu_map = _build_worker_gpu_map(gpu_ids, workers_per_gpu)
+    cluster = LocalCluster(
+        n_workers=len(worker_gpu_map),
+        threads_per_worker=1,
+        processes=True,
+    )
     client = Client(cluster)
-    return client, {i: gpu_id for i, gpu_id in enumerate(gpu_ids)}
+    _configure_worker_gpu_mapping(client, worker_gpu_map)
+    return client, cluster, worker_gpu_map
 
-def segment_chunk(chunk, model=None, **kwargs):
-    """ Segments an individual chunk using a specific GPU.
-    Args:
-        chunk (np.array): Image data to segment.
-        gpu_id (int): Identifier for the GPU to use.
-    """
+
+def segment_chunk(chunk, model=None, fail_to_empty=False, **kwargs):
+    """Segment an individual tile and return (mask, max_label)."""
+    tile_index = kwargs.pop("tile_index", None)
+    debug_memory = bool(kwargs.pop("debug_memory", False))
+    memory_log_every = int(kwargs.pop("memory_log_every", 1))
+
+    if debug_memory and _should_log_tile(tile_index, memory_log_every):
+        logging.warning(
+            "segment_chunk start tile=%s mem=%s",
+            tile_index,
+            _worker_memory_stats(),
+        )
+
+    if model is None and kwargs.get("model_spec") is not None:
+        model = _get_worker_model(kwargs.pop("model_spec"), kwargs.get("device", "cpu"))
     try:
         mask = segment_cellular_image(chunk, model, **kwargs)[0]
-    except Exception as e:
-        logging.error(f"Error segmenting chunk: {e}")
-        mask = np.zeros(chunk.shape[:-1], dtype=np.int64)
+    except Exception:
+        if not fail_to_empty:
+            raise
+        logging.exception("Error segmenting chunk, returning empty mask.")
+        mask = np.zeros(chunk.shape[:-1], dtype=np.int32)
+
+    if debug_memory and _should_log_tile(tile_index, memory_log_every):
+        logging.warning(
+            "segment_chunk end tile=%s nlabels=%s mem=%s",
+            tile_index,
+            int(mask.max()),
+            _worker_memory_stats(),
+        )
+
     return mask.astype(np.int32), mask.max()
 
-def segment_wsi(image, block_size, overlap, iou_depth, iou_threshold, **segmentation_kwargs):
+
+def _create_client(
+    gpu_ids=None,
+    workers_per_gpu=1,
+    dask_client: Optional[Client] = None,
+    scheduler_address: Optional[str] = None,
+):
+    cluster = None
+    created_client = False
+    normalized_gpu_ids = _normalize_gpu_ids(gpu_ids)
+    if dask_client is not None:
+        client = dask_client
+    elif scheduler_address is not None:
+        client = Client(scheduler_address)
+        created_client = True
+    elif normalized_gpu_ids is not None:
+        client, cluster, _ = setup_cluster(normalized_gpu_ids, workers_per_gpu=workers_per_gpu)
+        created_client = True
+    else:
+        client = None
+    return client, cluster, created_client
+
+
+def _build_tile_futures(
+    client: Optional[Client],
+    image: da.Array,
+    segmentation_kwargs: Dict[str, Any],
+    model_spec: Optional[Dict[str, Any]],
+    tile_batch_size: Optional[int] = None,
+):
+    delayed_blocks = image.to_delayed()
+    tile_indices = list(np.ndindex(*image.numblocks))
+    if client is None:
+        results = []
+        for index in tile_indices:
+            block = delayed_blocks[index].compute()
+            tile_kwargs = dict(segmentation_kwargs)
+            tile_kwargs["tile_index"] = index
+            if model_spec is not None:
+                tile_kwargs["model_spec"] = model_spec
+            results.append(segment_chunk(block, **tile_kwargs))
+        return tile_indices, results
+
+    if tile_batch_size is None or tile_batch_size < 1:
+        tile_batch_size = len(tile_indices)
+
+    results: List[Tuple[np.ndarray, np.int32]] = []
+    for start in range(0, len(tile_indices), tile_batch_size):
+        batch_indices = tile_indices[start:start + tile_batch_size]
+        seg_futures = []
+        for index in batch_indices:
+            block_future = client.compute(delayed_blocks[index])
+            tile_kwargs = dict(segmentation_kwargs)
+            tile_kwargs["tile_index"] = index
+            if model_spec is not None:
+                tile_kwargs["model_spec"] = model_spec
+            seg_futures.append(
+                client.submit(
+                    segment_chunk,
+                    block_future,
+                    pure=False,
+                    **tile_kwargs,
+                )
+            )
+        results.extend(client.gather(seg_futures))
+    return tile_indices, results
+
+
+def segment_wsi(
+    image,
+    block_size,
+    overlap,
+    iou_depth,
+    iou_threshold,
+    gpu_ids=None,
+    workers_per_gpu=1,
+    dask_client=None,
+    scheduler_address=None,
+    model_path=None,
+    model_name="cellsam_general",
+    model_version=None,
+    debug_memory=False,
+    memory_log_every=1,
+    tile_batch_size=None,
+    **segmentation_kwargs,
+):
+    """Segment a large image by tiles.
+
+    For multi-worker GPU inference, pass ``gpu_ids`` and ``workers_per_gpu``.
+    This creates one process worker per mapping entry
+    ``[gpu for gpu in gpu_ids for _ in range(workers_per_gpu)]`` and pins each
+    worker to one physical GPU via ``CUDA_VISIBLE_DEVICES``.
+    """
 
     if image.ndim == 2:
         image = image[..., None]
@@ -48,89 +280,88 @@ def segment_wsi(image, block_size, overlap, iou_depth, iou_threshold, **segmenta
     boundary = "periodic"
     image = da.overlap.overlap(image, depth + (0,), boundary)
 
-    block_iter = zip(
-        np.ndindex(*image.numblocks),
-        map(
-            functools.partial(operator.getitem, image),
-            da.core.slices_from_chunks(image.chunks),
-        ),
+    client, cluster, created_client = _create_client(
+        gpu_ids=gpu_ids,
+        workers_per_gpu=workers_per_gpu,
+        dask_client=dask_client,
+        scheduler_address=scheduler_address,
     )
+    normalized_gpu_ids = _normalize_gpu_ids(gpu_ids)
+    if client is not None and normalized_gpu_ids is not None:
+        worker_gpu_map = _build_worker_gpu_map(normalized_gpu_ids, workers_per_gpu)
+        _configure_worker_gpu_mapping(client, worker_gpu_map)
 
-    labeled_blocks = np.empty(image.numblocks[:-1], dtype=object)
-    total = None
+    model = segmentation_kwargs.pop("model", None)
+    model_spec = None
+    if model is None:
+        model_spec = {
+            "model_path": model_path,
+            "model_name": model_name,
+            "model_version": model_version,
+        }
+    segmentation_kwargs = {
+        **segmentation_kwargs,
+        "debug_memory": debug_memory,
+        "memory_log_every": memory_log_every,
+    }
 
-    total_blocks = np.prod(image.numblocks)
-    cumulative_time = 0
-    cnt = 0
+    try:
+        labeled_blocks = np.empty(image.numblocks[:-1], dtype=object)
+        running_total = np.int32(0)
 
-    # num blocks
-    print(f"Total blocks: {total_blocks}")
-    for index, input_block in tqdm(block_iter):
-        block_time = time.time()
-        cnt += 1
-
-        labeled_block, n = segment_chunk(
-            input_block,
-            **segmentation_kwargs
+        total_blocks = np.prod(image.numblocks)
+        print(f"Total blocks: {total_blocks}")
+        tile_indices, tile_results = _build_tile_futures(
+            client=client,
+            image=image,
+            segmentation_kwargs={**segmentation_kwargs, "model": model},
+            model_spec=model_spec,
+            tile_batch_size=tile_batch_size,
         )
-        # print("unique in block,", len(np.unique(labeled_block)))
 
-        shape = input_block.shape[:-1]
-        # labeled_block = da.from_delayed(labeled_block, shape=shape, dtype=np.int32)
+        for index, result in tqdm(zip(tile_indices, tile_results), total=len(tile_indices)):
+            labeled_block, n = result
+            n = np.int32(n)
+            if n > 0:
+                block_label_offset = np.where(labeled_block > 0, running_total, np.int32(0))
+                labeled_block = labeled_block + block_label_offset
+            running_total = np.int32(running_total + n)
 
-        total = np.int32(n) if total is None else np.int32(total + n)
-        block_label_offset = np.where(labeled_block > 0, total, np.int32(0))
-        labeled_block += block_label_offset
+            labeled_blocks[index[:-1]] = labeled_block
 
-        # labeled_block, n = dask.delayed(segment_chunk, nout=2)(
-        #     input_block,
-        #     model=None,
-        #     **segmentation_kwargs
-        # )
+        block_labeled = da.block(labeled_blocks.tolist())
 
-        # shape = input_block.shape[:-1]
-        # labeled_block = da.from_delayed(labeled_block, shape=shape, dtype=np.int32)
-        # n = dask.delayed(np.int32)(n)
-        # n = da.from_delayed(n, shape=(), dtype=np.int32)
+        depth = da.overlap.coerce_depth(len(depth), depth)
 
-        # total = n if total is None else total + n
+        if np.prod(block_labeled.numblocks) > 1:
+            iou_depth = da.overlap.coerce_depth(len(depth), iou_depth)
 
-        # block_label_offset = da.where(labeled_block > 0, total, np.int32(0))
-        # labeled_block += block_label_offset
+            if any(iou_depth[ax] > depth[ax] for ax in depth.keys()):
+                raise ValueError("iou_depth (%s) > depth (%s)" % (iou_depth, depth))
 
-        labeled_blocks[index[:-1]] = labeled_block
-        total += np.int32(n)
+            trim_depth = {k: depth[k] - iou_depth[k] for k in depth.keys()}
+            block_labeled = da.overlap.trim_internal(
+                block_labeled, trim_depth, boundary=boundary
+            )
+            block_labeled = link_labels(
+                block_labeled,
+                running_total,
+                iou_depth,
+                iou_threshold=iou_threshold,
+            )
+        else:
+            iou_depth = da.overlap.coerce_depth(len(depth), iou_depth)
 
-        bt = time.time() - block_time
-        cumulative_time += bt
-
-    block_labeled = da.block(labeled_blocks.tolist())
-
-    depth = da.overlap.coerce_depth(len(depth), depth)
-
-    if np.prod(block_labeled.numblocks) > 1:
-        iou_depth = da.overlap.coerce_depth(len(depth), iou_depth)
-
-        if any(iou_depth[ax] > depth[ax] for ax in depth.keys()):
-            raise ValueError("iou_depth (%s) > depth (%s)" % (iou_depth, depth))
-
-        trim_depth = {k: depth[k] - iou_depth[k] for k in depth.keys()}
         block_labeled = da.overlap.trim_internal(
-            block_labeled, trim_depth, boundary=boundary
+            block_labeled, iou_depth, boundary=boundary
         )
-        block_labeled = link_labels(
-            block_labeled,
-            total,
-            iou_depth,
-            iou_threshold=iou_threshold,
-        )
-    else:
-        iou_depth = da.overlap.coerce_depth(len(depth), iou_depth)
-
-    block_labeled = da.overlap.trim_internal(
-        block_labeled, iou_depth, boundary=boundary
-    )
-    return block_labeled
+        return block_labeled
+    finally:
+        if created_client and cluster is not None:
+            client.close()
+            cluster.close()
+        elif created_client and client is not None:
+            client.close()
 
 
 
